@@ -1,0 +1,99 @@
+import json
+import os
+
+import scipy.io
+import torch
+import numpy as np
+import albumentations as A
+
+from skimage import io
+from albumentations.pytorch import ToTensorV2
+from torch.utils.data import Dataset, DataLoader
+from torch.utils.data.distributed import DistributedSampler
+
+from PIL import Image
+def read_from_json(json_path):
+    with open(json_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    return data
+
+
+class DataFolder(Dataset):
+    def __init__(
+            self,
+            cfg,
+            mode
+    ):
+        anno_json = read_from_json(f'datasets/{cfg.data.name}/{mode}.json')
+        self.classes = anno_json.pop('classes')
+        self.data = anno_json
+        self.img_paths = list(anno_json.keys())
+        self.keys = ['image', 'keypoints'] + [f'keypoints{i}' for i in range(1, cfg.data.num_classes)] + ['mask']
+
+        self.phase = mode
+        self.dataset = cfg.data.name
+
+        additional_targets = {}
+        for i in range(1, cfg.data.num_classes):
+            additional_targets.update({'keypoints%d' % i: 'keypoints'})
+
+        self.transform = A.Compose(
+            [getattr(A, tf_dict.pop('type'))(**tf_dict) for tf_dict in cfg.data.get(mode).transform] + [ToTensorV2()],
+            p=1, keypoint_params=A.KeypointParams(format='xy'),
+            additional_targets=additional_targets, is_check_shapes=False
+        )
+
+    def __len__(self):
+        return len(self.data)
+
+    def __getitem__(self, index: int):
+        assert index <= len(self), 'index range error'
+
+        index = index % len(self.data)
+
+        img_path = self.img_paths[index]
+       
+        values = ([io.imread(f'../segmentor/{img_path}')[..., :3]] +
+                    [np.array(point).reshape(-1, 2) for point in self.data[img_path]])
+      
+  
+        if self.dataset == 'consep':
+            mask_path = f'{img_path[:-4].replace("Images", "Labels")}.npy'
+            mask = np.load(f'../segmentor/{mask_path}')[:, :, 0]
+        else:
+            mask = np.load(f'../segmentor/{img_path.replace("Images", "Masks")[:-4]}.npy', allow_pickle=True)[()][
+                        'inst_map']
+        mask = (mask > 0).astype(float)
+        dis_map = self.generate_distance_map(mask)
+
+        values.append(mask)
+
+        ori_shape = values[0].shape[:2]
+        sample = dict(zip(self.keys, values))
+        res = self.transform(**sample)
+        res = list(res.values())
+
+        img = res[0]
+        labels = []
+        for i in range(1, len(res) - 1):
+            res[i] = torch.tensor(res[i])
+            labels.append(torch.full((len(res[i]),), i - 1))
+        mask = res[-1]
+
+        return img, torch.cat(res[1:-1]), torch.cat(labels), mask, torch.as_tensor(ori_shape)
+    def generate_distance_map(self,gt_map):
+
+        height, width = gt_map.shape
+        distance_map = torch.zeros_like(torch.from_numpy(gt_map), dtype=torch.float32)
+        foreground_mask = torch.from_numpy(gt_map) == 1
+
+        if foreground_mask.sum() > 0:
+            y, x = torch.where(foreground_mask)  
+            center_y = y.float().mean().long()
+            center_x = x.float().mean().long()
+
+            y_coords, x_coords = torch.meshgrid(torch.arange(height), torch.arange(width))
+            dist_map = torch.sqrt((y_coords - center_y)**2 + (x_coords - center_x)**2)
+            distance_map = dist_map
+
+        return distance_map
